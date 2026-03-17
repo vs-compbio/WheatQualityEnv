@@ -22,7 +22,7 @@ box::use(
     mutate, filter, select, across, all_of, any_of,
     group_by, summarise, arrange, desc, n_distinct, distinct,
     count, transmute, rename, left_join, case_when, if_else,
-    row_number, pull, ungroup
+    row_number, pull, ungroup, bind_rows, anti_join, semi_join
   ],
   tidyr[pivot_longer, pivot_wider],
   stringr[str_squish, str_to_upper],
@@ -35,14 +35,14 @@ box::use(
 #.................................................................
 # required colun helper (It ensure that each function finds required set of columns in the data supplied)
 # ................................................................
-.require_cols <- function(dat, cols, fnCall = "This function") {
+.require_cols <- function(dat, cols, call_name = "This function") {
   missing_cols <- setdiff(cols, names(dat))
 
   if (length(missing_cols)) {
     stop(
       sprintf(
         "%s is missing required columns: %s",
-        fn,
+        call_name,
         paste(missing_cols, collapse = ", ")
       ),
       call. = FALSE
@@ -81,7 +81,7 @@ resolve_trait_cols <- function(dat, trait_cols) {
     trait_names <- trait_cols
 
   } else {
-    stop("trait_cols must be numeric positions or character names.", call. = FALSE)
+    stop("trait_cols must be supplied as numeric positions or character names.", call. = FALSE)
   }
 
   unique(trait_names)
@@ -95,7 +95,7 @@ resolve_trait_cols <- function(dat, trait_cols) {
 # easier to reuse across the pipelines.
 #
 # Added columns:
-# - MARKT_CLASS : cleaned version of CLASS
+# - MARKET_CLASS : cleaned version of CLASS
 # - YEAR_ID    : character version of YEARB
 # - LOCATION_ID  : cleaned version of LOCATION
 # - GENOTYPE_ID: cleaned version of VAR
@@ -111,7 +111,7 @@ prepare_stage2_input <- function(clean_dat,
   .require_cols(
     clean_dat,    # clean_dat should be a cleaned version of data from stage1 cleaning
     c(class_col, year_col, loc_col, geno_col),
-    fnCall = "prepare_stage2_input"
+    call_name = "prepare_stage2_input"
   )
 
   out <- clean_dat |>              # rename some columns, make sure the datatype is correct (if not conver), and remove rows with missing market class and genotype ID values
@@ -503,12 +503,12 @@ run_one_class_qc <- function(prepared_dat,
                              min_n_env_trait = 10,
                              mad_k = 6,
                              dup_disagree_k = 7) {
-  .require_cols(prepared_dat, "MARKT_CLASS", call_name = "run_one_class_qc")
+  .require_cols(prepared_dat, "MARKET_CLASS", call_name = "run_one_class_qc")
 
   class_value <- str_to_upper(str_squish(as.character(class_value)))
 
   class_dat <- prepared_dat |>
-    filter(MARKT_CLASS == class_value)
+    filter(MARKET_CLASS == class_value)
 
   if (nrow(class_dat) == 0) {
     stop("No rows found for class: ", class_value, call. = FALSE)
@@ -533,16 +533,16 @@ run_all_class_qc <- function(prepared_dat,
                              class_values = NULL,
                              min_shared_genotypes = 2,
                              keep_largest_component = TRUE,
-                             min_n_env_trait = 10,
-                             mad_k = 6,
-                             dup_disagree_k = 7) {
-  .require_cols(prepared_dat, "MARKT_CLASS", call_name = "run_all_class_qc")
+                             min_n_env_trait = NULL,
+                             mad_k = NULL,
+                             dup_disagree_k = NULL) {
+  .require_cols(prepared_dat, "MARKET_CLASS", call_name = "run_all_class_qc")
 
   available_classes <- prepared_dat |>
-    filter(!is.na(MARKT_CLASS), MARKT_CLASS != "") |>
-    distinct(MARKT_CLASS) |>
-    arrange(MARKT_CLASS) |>
-    pull(MARKT_CLASS)
+    filter(!is.na(MARKET_CLASS), MARKET_CLASS != "") |>
+    distinct(MARKET_CLASS) |>
+    arrange(MARKET_CLASS) |>
+    pull(MARKET_CLASS)
 
   if (is.null(class_values)) {
     class_values <- available_classes
@@ -555,7 +555,7 @@ run_all_class_qc <- function(prepared_dat,
     stop("No valid class values were found in prepared_dat.", call. = FALSE)
   }
 
-  split_data <- split(prepared_dat, prepared_dat$MARKT_CLASS, drop = TRUE)
+  split_data <- split(prepared_dat, prepared_dat$MARKET_CLASS, drop = TRUE)
   split_data <- split_data[class_values]
 
   by_class <- imap(

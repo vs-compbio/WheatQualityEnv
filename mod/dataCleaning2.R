@@ -146,59 +146,15 @@ prepare_stage2_input <- function(clean_dat,
 build_environment_network <- function(dat,
                                       env_col = "ENV_ID",
                                       geno_col = "GENOTYPE_ID",
-                                      min_shared_genotypes = 2) {   # play with this parameter and see how it afects the total number of ENVs
-  .require_cols(dat, c(env_col, geno_col), call_name = "build_environment_network")
-
-  env_geno <- dat |>  # creates a dataframe with unique env and geno combination
-    filter(!is.na(.data[[env_col]]), !is.na(.data[[geno_col]]), .data[[geno_col]] != "") |>
-    distinct(
-      env = .data[[env_col]],
-      genotype = .data[[geno_col]]
-    )
-
-  pairs <- env_geno |>
-    dplyr::inner_join(          # inner joins the env_geno to itself by "genotype" column in evo_geno variable. It shows 
-      env_geno,
-      by = "genotype",
-      relationship = "many-to-many",
-      suffix = c("_x", "_y")
-    ) |>
-    filter(env_x < env_y) |>
-    count(env_x, env_y, name = "shared_genotypes") |>
-    filter(shared_genotypes >= min_shared_genotypes) |>
-    transmute(
-      from = env_x,
-      to = env_y,
-      weight = shared_genotypes
-    )
-
-  vertices <- tibble(name = sort(unique(dat[[env_col]])))
-
-  graph <- graph_from_data_frame(
-    d = pairs,
-    directed = FALSE,
-    vertices = vertices
-  )
-
-  list(
-    edges = pairs,
-    graph = graph
-  )
-}
-
-
-build_environment_network <- function(dat,
-                                      env_col = "ENV_ID",
-                                      geno_col = "GENOTYPE_ID",
                                       market_col = "MARKET_CLASS",
-                                      min_shared_genotypes = 2) {
+                                      min_shared_genotypes = 2) {   # play with this parameter and see how it afects the total number of ENVs
   .require_cols(
     dat,
     c(env_col, geno_col, market_col),
     call_name = "build_environment_network"
   )
 
-  env_geno <- dat |>
+  env_geno <- dat |>      # creates a dataframe with unique env and geno combination
     filter(
       !is.na(.data[[env_col]]),
       !is.na(.data[[geno_col]]),
@@ -212,7 +168,7 @@ build_environment_network <- function(dat,
       genotype = .data[[geno_col]]
     )
 
-  pairs <- env_geno |>
+  pairs <- env_geno |>              # inner joins the env_geno to itself by "genotype" column in evo_geno variable. It shows
     dplyr::inner_join(
       env_geno,
       by = c("market_class", "genotype"),
@@ -250,5 +206,374 @@ build_environment_network <- function(dat,
   list(
     edges = pairs,
     graph = graphs
+  )
+}
+
+
+#..................................................................###
+# Keep the largest connected network component
+###...............................................................
+#@ export
+keep_largest_env_component <- function(dat,
+                                       env_col = "ENV_ID",
+                                       geno_col = "GENOTYPE_ID",
+                                       market_col = "MARKET_CLASS",
+                                       min_shared_genotypes = 2) {
+  net <- build_environment_network(
+    dat = dat,
+    env_col = env_col,
+    geno_col = geno_col,
+    market_col = market_col,
+    min_shared_genotypes = min_shared_genotypes
+  )
+
+  all_envs <- dat |>
+    filter(
+      !is.na(.data[[market_col]]),
+      .data[[market_col]] != "",
+      !is.na(.data[[env_col]]),
+      .data[[env_col]] != ""
+    ) |>
+    distinct(
+      market_class = .data[[market_col]],
+      env = .data[[env_col]]
+    )
+
+  env_split <- split(all_envs, all_envs$market_class)
+
+  graph_list <- lapply(names(env_split), function(mc) {
+    g <- net$graph[[mc]]
+
+    if (is.null(g)) {
+      g <- graph_from_data_frame(
+        d = tibble(
+          from = character(),
+          to = character(),
+          weight = numeric()
+        ),
+        directed = FALSE,
+        vertices = env_split[[mc]] |>
+          transmute(name = env)
+      )
+    }
+
+    g
+  })
+  names(graph_list) <- names(env_split)
+
+  env_keep <- lapply(names(graph_list), function(mc) {
+    g <- graph_list[[mc]]
+
+    if (gorder(g) == 0) {
+      return(tibble(
+        market_class = mc,
+        env = character()
+      ))
+    }
+
+    comp <- components(g)
+    largest_id <- which.max(comp$csize)
+
+    tibble(
+      market_class = mc,
+      env = names(comp$membership[comp$membership == largest_id])
+    )
+  }) |>
+    bind_rows()
+
+  env_removed <- all_envs |>
+    anti_join(env_keep, by = c("market_class", "env"))
+
+  join_by_env_market <- stats::setNames(
+    c("env", "market_class"),
+    c(env_col, market_col)
+  )
+
+  dat_keep <- dat |>
+    semi_join(env_keep, by = join_by_env_market)
+
+  list(
+    env_keep = env_keep,
+    env_removed = env_removed,
+    data = dat_keep,
+    edges = net$edges,
+    graph = graph_list
+  )
+}
+
+
+#.................................................................................................
+# Outlier detection
+#...................................................................................................
+# Four methods of outlier detection are used
+# flags are generated and new dataframe is produced. It is upto the us to decalre a value outlier or not!
+
+#' @export
+outlier_detection <- function(data, env_col, trait_cols) {
+  # --- Internal Helper Functions ---
+  .flag_mad <- function(x) {
+    if (sum(!is.na(x)) < 5) return(rep(0L, length(x)))
+    z_mad <- abs(x - median(x, na.rm = TRUE)) / (mad(x, na.rm = TRUE) + 1e-9)
+    as.integer(replace_na(z_mad > 3, FALSE))
+  }
+
+  .flag_tukey <- function(x) {
+    if (sum(!is.na(x)) < 5) return(rep(0L, length(x)))
+    q <- quantile(x, probs = c(0.25, 0.75), na.rm = TRUE)
+    iqr <- diff(q)
+    as.integer(replace_na(x < (q - 1.5 * iqr) | x > (q + 1.5 * iqr), FALSE))
+  }
+
+  .flag_huber <- function(x) {
+    if (sum(!is.na(x)) < 5) return(rep(0L, length(x)))
+    z <- 0.6745 * (x - median(x, na.rm = TRUE)) / (mad(x, na.rm = TRUE) + 1e-9)
+    as.integer(replace_na(abs(z) > 3, FALSE))
+  }
+
+  .flag_gesd <- function(x) {
+    flags <- rep(0L, length(x))
+    valid_idx <- which(!is.na(x))
+    if (length(valid_idx) < 10) return(flags)
+    try({
+      res <- EnvStats::rosnerTest(x[valid_idx], k = 3, alpha = 0.05)
+      if(any(res$all.stats$Outlier)) {
+        out_in_valid <- res$all.stats$Obs.Num[res$all.stats$Outlier]
+        flags[valid_idx[out_in_valid]] <- 1L
+      }
+    }, silent = TRUE)
+    return(flags)
+  }
+
+  # --- Main Logic ---
+  
+  existing_traits <- intersect(trait_cols, names(data))
+
+  scored_data_all <- data %>%
+    group_by(across(all_of(env_col))) %>%
+    mutate(across(all_of(existing_traits),
+                  list(md = .flag_mad, tk = .flag_tukey, hb = .flag_huber, gs = .flag_gesd),
+                  .names = "{.col}_{.fn}")) %>%  # create per-method flags for each trait
+    mutate(across(all_of(existing_traits),
+                  ~ rowSums(across(all_of(paste0(cur_column(), c("_md", "_tk", "_hb", "_gs"))))),
+                  .names = "score_{.col}")) %>%  # sum the 4 method flags into one score per trait
+    ungroup()
+
+  audit_df <- scored_data_all %>%
+    filter(if_any(starts_with("score_"), ~ . > 0))  # keep rows where any trait has any positive outlier score
+
+  scored_data <- scored_data_all %>%
+    select(-ends_with("_md"), -ends_with("_tk"), -ends_with("_hb"), -ends_with("_gs"))  # drop method-wise flags only from full_data
+  
+  return(list(
+    full_data = scored_data,
+    audit_data = audit_df
+  ))
+}
+
+
+
+## ......................................main trait QC
+run_trait_qc <- function(dat,
+                         trait_cols = NULL,
+                         env_col = "ENV_ID",
+                         geno_col = "GENOTYPE_ID",
+                         year_col = "YEAR_ID",
+                         loc_col = "LOCATION_ID") {
+
+  .require_cols(dat, c(env_col, geno_col), call_name = "run_trait_qc")  # check required ID columns
+  trait_names <- resolve_trait_cols(dat, trait_cols)  # resolve trait columns to process
+
+  id_keep <- c(env_col, geno_col, year_col, loc_col)  # candidate ID/meta columns to carry along
+  id_keep <- id_keep[id_keep %in% names(dat)]  # keep only columns that actually exist
+
+  base_dat <- dat |>
+    mutate(.row_id = row_number())  # add stable row ID for joining long/wide outputs
+
+  qc_res <- outlier_detection(
+    data = base_dat,
+    env_col = env_col,
+    trait_cols = trait_names
+  )  # run environment-wise outlier scoring only
+
+  score_cols <- paste0("score_", trait_names)  # expected score columns from outlier_detection
+  score_cols <- score_cols[score_cols %in% names(qc_res$full_data)]  # keep only score columns that were created
+
+  score_long <- qc_res$full_data |>
+    select(.row_id, all_of(score_cols)) |>
+    pivot_longer(
+      cols = all_of(score_cols),
+      names_to = "score_trait",
+      values_to = "outlier_score"
+    ) |>
+    mutate(
+      trait = sub("^score_", "", score_trait),
+      outlier_score = if_else(is.na(outlier_score), 0L, outlier_score)
+    ) |>
+    select(.row_id, trait, outlier_score)  # convert score columns to long form by trait
+
+  long_flags <- base_dat |>
+    select(.row_id, all_of(c(id_keep, trait_names))) |>
+    pivot_longer(
+      cols = all_of(trait_names),
+      names_to = "trait",
+      values_to = "value"
+    ) |>
+    left_join(score_long, by = c(".row_id", "trait")) |>
+    rename(
+      env = all_of(env_col),
+      genotype = all_of(geno_col)
+    ) |>
+    mutate(
+      outlier_score = if_else(is.na(outlier_score), 0L, outlier_score),
+      is_env_outlier = outlier_score > 0L,
+      exclude = FALSE,
+      value_clean = value
+    )  # flag only; do not exclude or overwrite values
+
+  if (year_col %in% names(dat)) {
+    long_flags <- long_flags |>
+      rename(year = all_of(year_col))  # standardize year column name if present
+  }
+
+  if (loc_col %in% names(dat)) {
+    long_flags <- long_flags |>
+      rename(location = all_of(loc_col))  # standardize location column name if present
+  }
+
+  flagged_data <- qc_res$full_data |>
+    select(-.row_id)  # keep original data with added score_* columns
+
+  audit_data <- qc_res$audit_data |>
+    select(-.row_id)  # keep only rows with at least one non-zero outlier score
+
+  list(
+    long_flags = long_flags,
+    flagged_data = flagged_data,
+    clean_data = flagged_data,
+    audit_data = audit_data,
+    trait_names = trait_names
+  )  # clean_data kept for backward compatibility; nothing is removed
+}
+
+
+############ internla worker for runall classes function
+.run_class_qc <- function(class_dat,
+                          class_value,
+                          trait_cols = NULL,
+                          min_shared_genotypes = 2,
+                          keep_largest_component = TRUE,
+                          min_n_env_trait = 10,
+                          mad_k = 6,
+                          dup_disagree_k = 7) {
+  network <- keep_largest_env_component(
+    dat = class_dat,
+    min_shared_genotypes = min_shared_genotypes
+  )
+
+  analysis_data <- if (isTRUE(keep_largest_component)) network$data else class_dat
+
+  qc <- run_trait_qc(
+    dat = analysis_data,
+    trait_cols = trait_cols,
+    min_n_env_trait = min_n_env_trait,
+    mad_k = mad_k,
+    dup_disagree_k = dup_disagree_k
+  )
+
+  list(
+    class_value = class_value,
+    class_data = class_dat,
+    analysis_data = analysis_data,
+    network = network,
+    qc = qc
+  )
+}
+
+
+
+
+###------------------------------------------------------------
+# Run one class
+#------------------------------------------------------------
+run_one_class_qc <- function(prepared_dat,
+                             class_value,
+                             trait_cols = NULL,
+                             min_shared_genotypes = 2,
+                             keep_largest_component = TRUE,
+                             min_n_env_trait = 10,
+                             mad_k = 6,
+                             dup_disagree_k = 7) {
+  .require_cols(prepared_dat, "MARKT_CLASS", call_name = "run_one_class_qc")
+
+  class_value <- str_to_upper(str_squish(as.character(class_value)))
+
+  class_dat <- prepared_dat |>
+    filter(MARKT_CLASS == class_value)
+
+  if (nrow(class_dat) == 0) {
+    stop("No rows found for class: ", class_value, call. = FALSE)
+  }
+
+  .run_class_qc(
+    class_dat = class_dat,
+    class_value = class_value,
+    trait_cols = trait_cols,
+    min_shared_genotypes = min_shared_genotypes,
+    keep_largest_component = keep_largest_component,
+    min_n_env_trait = min_n_env_trait,
+    mad_k = mad_k,
+    dup_disagree_k = dup_disagree_k
+  )
+}
+
+
+# run all classes
+run_all_class_qc <- function(prepared_dat,
+                             trait_cols = NULL,
+                             class_values = NULL,
+                             min_shared_genotypes = 2,
+                             keep_largest_component = TRUE,
+                             min_n_env_trait = 10,
+                             mad_k = 6,
+                             dup_disagree_k = 7) {
+  .require_cols(prepared_dat, "MARKT_CLASS", call_name = "run_all_class_qc")
+
+  available_classes <- prepared_dat |>
+    filter(!is.na(MARKT_CLASS), MARKT_CLASS != "") |>
+    distinct(MARKT_CLASS) |>
+    arrange(MARKT_CLASS) |>
+    pull(MARKT_CLASS)
+
+  if (is.null(class_values)) {
+    class_values <- available_classes
+  } else {
+    class_values <- str_to_upper(str_squish(as.character(class_values)))
+    class_values <- intersect(class_values, available_classes)
+  }
+
+  if (length(class_values) == 0) {
+    stop("No valid class values were found in prepared_dat.", call. = FALSE)
+  }
+
+  split_data <- split(prepared_dat, prepared_dat$MARKT_CLASS, drop = TRUE)
+  split_data <- split_data[class_values]
+
+  by_class <- imap(
+    split_data,
+    ~ .run_class_qc(
+      class_dat = .x,
+      class_value = .y,
+      trait_cols = trait_cols,
+      min_shared_genotypes = min_shared_genotypes,
+      keep_largest_component = keep_largest_component,
+      min_n_env_trait = min_n_env_trait,
+      mad_k = mad_k,
+      dup_disagree_k = dup_disagree_k
+    )
+  )
+
+  list(
+    class_values = class_values,
+    by_class = by_class
   )
 }

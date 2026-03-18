@@ -462,9 +462,10 @@ run_trait_qc <- function(dat,
                           trait_cols = NULL,
                           min_shared_genotypes = 2,
                           keep_largest_component = TRUE,
-                          min_n_env_trait = 10,
-                          mad_k = 6,
-                          dup_disagree_k = 7) {
+                          min_n_env_trait = 10
+                          #mad_k = 6,
+                          #dup_disagree_k = 7
+                        ) {
   network <- keep_largest_env_component(
     dat = class_dat,
     min_shared_genotypes = min_shared_genotypes
@@ -475,9 +476,9 @@ run_trait_qc <- function(dat,
   qc <- run_trait_qc(
     dat = analysis_data,
     trait_cols = trait_cols,
-    min_n_env_trait = min_n_env_trait,
-    mad_k = mad_k,
-    dup_disagree_k = dup_disagree_k
+    min_n_env_trait = min_n_env_trait
+    #mad_k = mad_k,
+    #dup_disagree_k = dup_disagree_k
   )
 
   list(
@@ -500,9 +501,10 @@ run_one_class_qc <- function(prepared_dat,
                              trait_cols = NULL,
                              min_shared_genotypes = 2,
                              keep_largest_component = TRUE,
-                             min_n_env_trait = 10,
-                             mad_k = 6,
-                             dup_disagree_k = 7) {
+                             min_n_env_trait = 10
+                             #mad_k = 6,
+                             #dup_disagree_k = 7
+                             ) {
   .require_cols(prepared_dat, "MARKET_CLASS", call_name = "run_one_class_qc")
 
   class_value <- str_to_upper(str_squish(as.character(class_value)))
@@ -520,9 +522,9 @@ run_one_class_qc <- function(prepared_dat,
     trait_cols = trait_cols,
     min_shared_genotypes = min_shared_genotypes,
     keep_largest_component = keep_largest_component,
-    min_n_env_trait = min_n_env_trait,
-    mad_k = mad_k,
-    dup_disagree_k = dup_disagree_k
+    min_n_env_trait = min_n_env_trait
+    #mad_k = mad_k,
+    #dup_disagree_k = dup_disagree_k
   )
 }
 
@@ -533,9 +535,10 @@ run_all_class_qc <- function(prepared_dat,
                              class_values = NULL,
                              min_shared_genotypes = 2,
                              keep_largest_component = TRUE,
-                             min_n_env_trait = NULL,
-                             mad_k = NULL,
-                             dup_disagree_k = NULL) {
+                             min_n_env_trait = NULL
+                             #mad_k = NULL,
+                             #dup_disagree_k = NULL
+                             ) {
   .require_cols(prepared_dat, "MARKET_CLASS", call_name = "run_all_class_qc")
 
   available_classes <- prepared_dat |>
@@ -566,14 +569,109 @@ run_all_class_qc <- function(prepared_dat,
       trait_cols = trait_cols,
       min_shared_genotypes = min_shared_genotypes,
       keep_largest_component = keep_largest_component,
-      min_n_env_trait = min_n_env_trait,
-      mad_k = mad_k,
-      dup_disagree_k = dup_disagree_k
+      min_n_env_trait = min_n_env_trait
+      #mad_k = mad_k,
+      #dup_disagree_k = dup_disagree_k
     )
   )
 
   list(
     class_values = class_values,
     by_class = by_class
+  )
+}
+
+
+
+#########################################################################################################################################################################################
+########################..............................................RUNNING AL THE FUNCTION IN ONE FUNCTION.......................................................................
+
+# internal helper
+.combine_all_classes_outputs <- function(all_class_res) {
+  by_class <- all_class_res$by_class   # extract result of each class
+
+  list(
+    class_data = map_dfr(by_class, ~ .x$class_data, .id = "result_class" ),
+    analysis_data = map_dfr(by_class, ~ .x$analysis_data, .id = "result_class"),
+    audit_data = map_dfr(by_class, ~ .x$audit_data, .id = "result_class"),
+    flagged_data = map_dfr(by_class, ~ .x$flagged_data, .id = "result_class"),
+    long_flags = map_dfr(by_class, ~ .x$long_flags, .id = "result_class"),
+    env_keep = map_dfr(by_class, ~ .x$env_keep, .id = "result_class"),
+    env_remove = map_dfr(by_class, ~ .x$env_remove, .id = "result_class"),
+    network_edges = map_dfr(by_class, ~ .x$network_edges, .id = "result_class"),
+
+  )
+
+}
+#............................................................................................................
+#### Main stage 2 analysis function which will actually do the QC
+# ...........................................................................................................
+run_stage2Cleaning <-function(clean_dat,
+                              trait_cols,
+                              run_mode = NULL, # chose between "all" and "one"
+                              class_value = NULL,
+                              class_values = NULL,
+                              class_col = "CLASS",
+                              year_col = "YEARB",
+                              loc_col = "LOCATION",
+                              geno_col = "VAR",
+                              drop_missing_class =TRUE,
+                              drop_missing_genotype = TRUE,
+                              min_shared_genotypes = 2,
+                              keep_largest_component = TRUE,
+                              min_n_env_trait = NULL,
+                              make_combined_tables = TRUE) {
+  
+  run_mode <- match.arg(run_mode)
+
+  prepare_dat <- prepare_stage2_input(
+    clean_dat = clean_dat,
+    class_col = class_col,
+    year_col = tear_col,
+    loc_col = loc_col,
+    geno_col = geno_col,
+    drop_missing_class = drop_missing_class,
+    drop_missing_genotype = drop_missing_genotype
+  )
+
+  if (run_mode = "one") {
+    if (is.null(class_values) || length(class_value) != 1) {
+      stop("For run_mod = 'one', supply exactly one class value.", call. = FALSE)
+    }
+
+    res <- run_one_class_qc(       # run one selected class
+      prepared_dat = prepare_dat,
+      class_value = class_value,
+      trait_cols = trait_cols,
+      min_shared_genotypes = min_shared_genotypes,
+      keep_largest_component = keep_largest_component,
+      min_n_env_trait = min_n_env_trait      
+    )
+
+    return(list(
+      prepare_data = prepare_dat,
+      result = res
+    ))
+  } 
+
+  res <- run_all_class_qc(
+    prepared_dat = prepare_dat,
+    trait_cols = trait_cols,
+    class_values = class_value,
+    min_shared_genotypes = min_shared_genotypes,
+    keep_largest_component = keep_largest_component,
+    min_n_env_trait = min_n_env_trait
+  )
+
+  combined <- NULL
+  if (isTRUE(make_combined_table)) {
+    combined = .combine_all_classes_outputs(res)  # build stacked tables in output
+  }
+
+  list(
+    prepare_dat = prepare_dat,
+    result = res,
+    combined = combined
+
   )
 }

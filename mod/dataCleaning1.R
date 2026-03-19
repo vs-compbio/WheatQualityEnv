@@ -16,7 +16,9 @@
 #     str_detect, word
 #   ]
 # )
-
+box::use(
+  ./sharedDeps[...]
+)
 
 
 # management condition markers ...............................................................
@@ -269,7 +271,7 @@ filter_locations_by_years <- function(df, min_years = 5, keep_rule = c("gt", "gt
 #............................................................ MAIN DATA CLEANING FUNCTION....
 # ................................................................................................................................................
 #' @export
-clean_wheat_quality <- function(file,
+run_stage1Cleaning <- function(file,
                                 coord_file = NULL,
                                 skip = 2,
                                 numeric_cols = numeric_cols,

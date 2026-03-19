@@ -2,7 +2,7 @@
 
 ## import packages and functions from sharedDeps.R
 box::use(
-  ./mod/sharedDeps[...]
+  ./sharedDeps[...]
 )
 
 # Stage-2 data cleaning script
@@ -60,7 +60,7 @@ box::use(
 # - character names, e.g. c("TWT", "WPROT")
 #
 # Returns a character vector of trait names.
-
+#' @export
 resolve_trait_cols <- function(dat, trait_cols) {
   if (is.numeric(trait_cols)) {   ## if numeric valeus for column index are provided
     if (any(is.na(trait_cols)) ||
@@ -100,6 +100,7 @@ resolve_trait_cols <- function(dat, trait_cols) {
 # - LOCATION_ID  : cleaned version of LOCATION
 # - GENOTYPE_ID: cleaned version of VAR
 # - ENV_ID: stable environment ID built from YEARB x LOCATION
+#' @export
 prepare_stage2_input <- function(clean_dat,
                                  class_col = "CLASS",
                                  year_col = "YEARB",
@@ -142,7 +143,7 @@ prepare_stage2_input <- function(clean_dat,
 # Build environment network
 # ------------------------------------------------------------
 # Two environments are connected if they share at least min_shared_genotypes (a given number) entries.
-
+#' @export
 build_environment_network <- function(dat,
                                       env_col = "ENV_ID",
                                       geno_col = "GENOTYPE_ID",
@@ -213,7 +214,7 @@ build_environment_network <- function(dat,
 #..................................................................###
 # Keep the largest connected network component
 ###...............................................................
-#@ export
+#' @export
 keep_largest_env_component <- function(dat,
                                        env_col = "ENV_ID",
                                        geno_col = "GENOTYPE_ID",
@@ -319,9 +320,15 @@ outlier_detection <- function(data, env_col, trait_cols) {
 
   .flag_tukey <- function(x) {
     if (sum(!is.na(x)) < 5) return(rep(0L, length(x)))
-    q <- quantile(x, probs = c(0.25, 0.75), na.rm = TRUE)
-    iqr <- diff(q)
-    as.integer(replace_na(x < (q - 1.5 * iqr) | x > (q + 1.5 * iqr), FALSE))
+    x_nonmiss <- x[!is.na(x)]
+    q1 <- quantile(x_nonmiss, 0.25, names = FALSE)
+    q3 <- quantile(x_nonmiss, 0.75, names = FALSE)
+    iqr <- q3 - q1
+    
+    lower <- q1 - 1.5 * iqr
+    upper <- q3 + 1.5 * iqr
+    
+    as.integer(tidyr::replace_na(x < lower | x > upper, FALSE))
   }
 
   .flag_huber <- function(x) {
@@ -330,38 +337,52 @@ outlier_detection <- function(data, env_col, trait_cols) {
     as.integer(replace_na(abs(z) > 3, FALSE))
   }
 
-  .flag_gesd <- function(x) {
-    flags <- rep(0L, length(x))
-    valid_idx <- which(!is.na(x))
-    if (length(valid_idx) < 10) return(flags)
-    try({
-      res <- EnvStats::rosnerTest(x[valid_idx], k = 3, alpha = 0.05)
-      if(any(res$all.stats$Outlier)) {
-        out_in_valid <- res$all.stats$Obs.Num[res$all.stats$Outlier]
-        flags[valid_idx[out_in_valid]] <- 1L
+  .flag_gesd <- function(x, grp = NULL) {
+  flags <- rep(0L, length(x))
+  valid_idx <- which(!is.na(x))
+  n <- length(valid_idx)
+
+  if (n < 10) return(flags)
+
+  k <- if (n < 15) 1L else if (n < 25) 2L else 3L
+
+  res <- tryCatch(
+    withCallingHandlers(
+      EnvStats::rosnerTest(x[valid_idx], k = k, alpha = 0.05),
+      warning = function(w) {
+        message("rosner warning in group ", grp, ": ", conditionMessage(w))
+        invokeRestart("muffleWarning")
       }
-    }, silent = TRUE)
-    return(flags)
+    ),
+    error = function(e) NULL
+  )
+
+  if (!is.null(res) && any(res$all.stats$Outlier)) {
+    out_in_valid <- res$all.stats$Obs.Num[res$all.stats$Outlier]
+    flags[valid_idx[out_in_valid]] <- 1L
   }
+
+  return(flags)
+}
 
   # --- Main Logic ---
   
   existing_traits <- intersect(trait_cols, names(data))
 
-  scored_data_all <- data %>%
-    group_by(across(all_of(env_col))) %>%
+  scored_data_all <- data |>
+    group_by(across(all_of(env_col))) |>
     mutate(across(all_of(existing_traits),
                   list(md = .flag_mad, tk = .flag_tukey, hb = .flag_huber, gs = .flag_gesd),
-                  .names = "{.col}_{.fn}")) %>%  # create per-method flags for each trait
+                  .names = "{.col}_{.fn}")) |>  # create per-method flags for each trait
     mutate(across(all_of(existing_traits),
                   ~ rowSums(across(all_of(paste0(cur_column(), c("_md", "_tk", "_hb", "_gs"))))),
-                  .names = "score_{.col}")) %>%  # sum the 4 method flags into one score per trait
+                  .names = "score_{.col}")) |>  # sum the 4 method flags into one score per trait
     ungroup()
 
-  audit_df <- scored_data_all %>%
+  audit_df <- scored_data_all |>
     filter(if_any(starts_with("score_"), ~ . > 0))  # keep rows where any trait has any positive outlier score
 
-  scored_data <- scored_data_all %>%
+  scored_data <- scored_data_all |>
     select(-ends_with("_md"), -ends_with("_tk"), -ends_with("_hb"), -ends_with("_gs"))  # drop method-wise flags only from full_data
   
   return(list(
@@ -373,8 +394,10 @@ outlier_detection <- function(data, env_col, trait_cols) {
 
 
 ## ......................................main trait QC
+#' @export
 run_trait_qc <- function(dat,
                          trait_cols = NULL,
+                         #min_n_env_trait = NULL,
                          env_col = "ENV_ID",
                          geno_col = "GENOTYPE_ID",
                          year_col = "YEAR_ID",
@@ -456,7 +479,8 @@ run_trait_qc <- function(dat,
 }
 
 
-############ internla worker for runall classes function
+############ internal worker for runall classes function
+#' @export
 .run_class_qc <- function(class_dat,
                           class_value,
                           trait_cols = NULL,
@@ -476,7 +500,7 @@ run_trait_qc <- function(dat,
   qc <- run_trait_qc(
     dat = analysis_data,
     trait_cols = trait_cols,
-    min_n_env_trait = min_n_env_trait
+    #min_n_env_trait = min_n_env_trait
     #mad_k = mad_k,
     #dup_disagree_k = dup_disagree_k
   )
@@ -496,6 +520,7 @@ run_trait_qc <- function(dat,
 ###------------------------------------------------------------
 # Run one class
 #------------------------------------------------------------
+#' @export
 run_one_class_qc <- function(prepared_dat,
                              class_value,
                              trait_cols = NULL,
@@ -561,7 +586,7 @@ run_all_class_qc <- function(prepared_dat,
   split_data <- split(prepared_dat, prepared_dat$MARKET_CLASS, drop = TRUE)
   split_data <- split_data[class_values]
 
-  by_class <- imap(
+  by_class <- purrr::imap(
     split_data,
     ~ .run_class_qc(
       class_dat = .x,
@@ -606,9 +631,10 @@ run_all_class_qc <- function(prepared_dat,
 #............................................................................................................
 #### Main stage 2 analysis function which will actually do the QC
 # ...........................................................................................................
+#' @export
 run_stage2Cleaning <-function(clean_dat,
                               trait_cols,
-                              run_mode = NULL, # chose between "all" and "one"
+                              run_mode = c("all", "one"), # chose between "all" and "one"
                               class_value = NULL,
                               class_values = NULL,
                               class_col = "CLASS",
@@ -627,15 +653,15 @@ run_stage2Cleaning <-function(clean_dat,
   prepare_dat <- prepare_stage2_input(
     clean_dat = clean_dat,
     class_col = class_col,
-    year_col = tear_col,
+    year_col = year_col,
     loc_col = loc_col,
     geno_col = geno_col,
     drop_missing_class = drop_missing_class,
     drop_missing_genotype = drop_missing_genotype
   )
 
-  if (run_mode = "one") {
-    if (is.null(class_values) || length(class_value) != 1) {
+  if (run_mode == "one") {
+    if (is.null(class_value) || length(class_value) != 1) {
       stop("For run_mod = 'one', supply exactly one class value.", call. = FALSE)
     }
 
@@ -657,14 +683,14 @@ run_stage2Cleaning <-function(clean_dat,
   res <- run_all_class_qc(
     prepared_dat = prepare_dat,
     trait_cols = trait_cols,
-    class_values = class_value,
+    class_values = class_values,
     min_shared_genotypes = min_shared_genotypes,
     keep_largest_component = keep_largest_component,
     min_n_env_trait = min_n_env_trait
   )
 
   combined <- NULL
-  if (isTRUE(make_combined_table)) {
+  if (isTRUE(make_combined_tables)) {
     combined = .combine_all_classes_outputs(res)  # build stacked tables in output
   }
 
@@ -674,4 +700,40 @@ run_stage2Cleaning <-function(clean_dat,
     combined = combined
 
   )
+}
+
+
+# ------------------------------------------------------------
+# Run stage-2 cleaning for one class and mask strong outliers
+# ------------------------------------------------------------
+# This helper wraps `run_stage2Cleaning(..., run_mode = "one")`
+# and then replaces trait values with NA when all four outlier
+# methods agree for that trait row (`score_* > outlier_score_cutoff`).
+#' @export
+process_outliers2NA <- function(resultStage2, trait_cols, outlier_score_cutoff = 3) {
+  flagged_data <- resultStage2$result$qc$flagged_data
+  score_cols <- grep("^score_", names(flagged_data), value = TRUE)
+  
+  missing_traits <- setdiff(trait_cols, names(flagged_data))
+  if (length(missing_traits) > 0) {
+    stop(
+      paste("Missing trait columns in flagged_data:", paste(missing_traits, collapse = ", ")),
+      call. = FALSE
+    )
+  }
+
+  flagged_data_updated <- flagged_data
+  
+  for (score_col in score_cols) {
+    trait_col <- sub("score_", "", score_col) # get the corresponding trait column name
+    flagged_data_updated <- flagged_data_updated |>
+      mutate(!!sym(trait_col) := if_else(!!sym(score_col) > outlier_score_cutoff, NA_real_, !!sym(trait_col)))
+  }
+  print("NA counts for each trait column before processing:")
+  print(sapply(trait_cols, function(col) sum(is.na(flagged_data[[col]]))))
+  print("NA counts for each trait column after processing:")
+  print(sapply(trait_cols, function(col) sum(is.na(flagged_data_updated[[col]]))))
+  print(paste("Total NA before:", sum(sapply(trait_cols, function(col) sum(is.na(flagged_data[[col]]))))))
+  print(paste("Total NA after:", sum(sapply(trait_cols, function(col) sum(is.na(flagged_data_updated[[col]]))))))
+  return(flagged_data_updated)
 }
